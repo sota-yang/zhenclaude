@@ -33,7 +33,7 @@ class Check:
 _CHECKS = (
     # authenticity
     Check("signature_tamper", "authenticity", "思考签名校验", "篡改后的签名返回 400",
-          "取一段带签名的思考块，改动签名中间 8 位后回传。", "篡改的签名未被拒绝",
+          "取一段带签名的思考块，以 prefix_mismatch_behavior=error（或不带该参数的默认策略）改动签名中间 8 位后回传；drop_block 策略下上游会丢块并返回 200，不能用于本项。", "篡改的签名未被拒绝",
           "原样转发思考块与 signature，不要在转发前删除，也不要拦截上游返回的 400。"),
     Check("signature_binding", "authenticity", "签名与会话绑定", "改动前文后，思考块失效",
           "改动首条消息后回传同一思考块，读取 input_transformations；并核对全部签名是否重复。", "签名未绑定当前会话",

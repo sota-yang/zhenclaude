@@ -142,7 +142,8 @@ def _choice_none(ctx: Context) -> Finding:
         return unknown(check, f"请求未成功（{reply.why()}）", **kw)
     if reply.of_type("tool_use"):
         return anomaly(check, "minor", "已设置 tool_choice=none，响应仍包含工具调用", **kw)
-    blocked = reply.no_answer()
-    if blocked or reply.stop_reason in ("max_tokens", "pause_turn"):
-        return unknown(check, blocked or f"输出未正常完成（stop_reason={reply.stop_reason}），无法验证禁用工具", **kw)
+    if reply.stop_reason == "refusal":
+        return unknown(check, reply.no_answer() or "模型拒绝回答，无法验证禁用工具", **kw)
+    if reply.stop_reason in ("max_tokens", "pause_turn"):
+        return unknown(check, f"输出未正常完成（stop_reason={reply.stop_reason}），无法验证禁用工具", **kw)
     return passed(check, "tool_choice=none 生效，未调用工具", **kw)

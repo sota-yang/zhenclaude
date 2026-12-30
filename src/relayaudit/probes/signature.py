@@ -51,11 +51,14 @@ def _produce(ctx: Context) -> dict | tuple[str, list[str]]:
 
 
 def replay_body(capture: dict, *, model: str | None = None, damage: str | None = None,
-                binding: bool = True) -> dict:
+                binding: bool = True, behavior: str = "drop_block") -> dict:
     """The next turn of the captured conversation.
 
     damage: None, "signature" (corrupt it), "history" (edit the first user
     message) or "no_thinking" (a control without the block).
+    behavior is the block_binding policy: "drop_block" for the replay and
+    binding checks that read input_transformations; "error" for the tamper
+    test, which expects the 400 the default policy gives.
     """
     source = capture["body"]
     body = {"model": model or source["model"], "max_tokens": 1024, "stream": True,
@@ -68,7 +71,7 @@ def replay_body(capture: dict, *, model: str | None = None, damage: str | None =
     if source["thinking"]["type"] == "adaptive":
         body["thinking"] = dict(source["thinking"])
         if binding:
-            body["thinking"]["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
+            body["thinking"]["block_binding"] = {"prefix_mismatch_behavior": behavior}
     else:
         body["thinking"], body["max_tokens"] = dict(source["thinking"]), 4096
     if "output_config" in source:
@@ -123,9 +126,12 @@ def _replay_all(ctx: Context, capture: dict) -> Iterator[Finding]:
         yield from (unknown(check, why, evidence=evidence) for check in left)
         return
 
-    damaged = send(replay_body(capture, damage="signature", binding=binding), "思考签名 · 篡改签名", beta=beta, fine=(400,))
+    # The tamper test expects the strict policy: with drop_block the official
+    # API drops the invalid block and succeeds 200, which is not a refusal.
+    damaged = send(replay_body(capture, damage="signature", binding=binding, behavior="error"),
+                   "思考签名 · 篡改签名", beta=beta, fine=(400,))
     proof = [*evidence, damaged.exchange]
-    tamper = _tamper(damaged, proof)
+    tamper = _tamper(damaged, proof, intact)
     yield tamper
     if damaged.ok:  # nobody looked at the block, so nothing else about it can be told
         why = "篡改的签名未被拒绝，思考块可能未送达上游"
@@ -134,14 +140,33 @@ def _replay_all(ctx: Context, capture: dict) -> Iterator[Finding]:
     yield _roundtrip(ctx, intact, evidence)
     checked = tamper.verdict is Verdict.PASS and not reasons_of(intact)
     yield _binding(ctx, capture, binding, intact, evidence)
-    yield _witness(ctx, capture, binding and checked, evidence)
+    yield _witness(ctx, capture, checked, binding, evidence)
 
 
-def _tamper(damaged: Reply, evidence: list[str]) -> Finding:
+def _tamper(damaged: Reply, evidence: list[str], intact: Reply) -> Finding:
     check, kw = "signature_tamper", dict(basis="documented", evidence=evidence, observed={"status": damaged.status},
                                          expected={"status": 400})
     if damaged.ok:
-        return anomaly(check, "major", "改动签名 8 位后仍返回 200", **kw)
+        detail = "改动签名 8 位后仍返回 200（error 策略下本应 400）"
+        observed = dict(kw["observed"])
+        intact_input, damaged_input = intact.total_input, damaged.total_input
+        if intact_input and damaged_input:
+            observed["input_tokens_intact"] = intact_input
+            observed["input_tokens_tampered"] = damaged_input
+            delta = intact_input - damaged_input
+            if delta > 0:
+                detail += (f"；输入计量少 {delta} token，签名块未被计费："
+                           "中转可能在转发前剥离了思考块，或上游静默丢弃")
+            elif delta == 0:
+                detail += "；签名块仍按原量计费，上游未校验签名"
+            else:
+                detail += f"；输入计量反而多 {abs(delta)} token"
+        dropped = reasons_of(damaged)
+        if dropped:
+            observed["dropped"] = sorted(dropped)
+            detail += f"；input_transformations 报告 {sorted(dropped)}"
+        kw["observed"] = observed
+        return anomaly(check, "major", detail, **kw)
     if damaged.status != 400:
         return unknown(check, f"响应不明确（{damaged.why()}）", **kw)
     return passed(check, "改动 8 位后返回 400", **kw)
@@ -172,17 +197,18 @@ def _binding(ctx: Context, capture: dict, binding: bool, intact: Reply, evidence
     return unknown(check, "响应未说明思考块是否仍有效", **kw)
 
 
-def _witness(ctx: Context, capture: dict, usable: bool, evidence: list[str]) -> Finding:
+def _witness(ctx: Context, capture: dict, usable: bool, binding: bool, evidence: list[str]) -> Finding:
     """A model that cannot read the claimed model's blocks, but can read those
     of cheaper and older ones, has to drop this block."""
     check, profile = "model_binding", ctx.profile
     if not profile.witness:
         return skipped(check, "官方文档未给出可用于核验该型号的读取规则")
     if not usable:
-        return unknown(check, "中转不支持签名诊断参数，或思考块已失效", evidence=evidence)
+        return unknown(check, "签名篡改未被拒绝，或原会话回传已失效，无法进行跨型号核验", evidence=evidence)
     other = profile_for(profile.witness)
-    reply = ctx.target.messages(replay_body(capture, model=other.id), f"思考签名 · 交由 {other.name} 读取",
-                                beta=BINDING_BETA, once=True, fine=REFUSED)
+    beta = BINDING_BETA if binding else None
+    reply = ctx.target.messages(replay_body(capture, model=other.id, binding=binding),
+                                f"思考签名 · 交由 {other.name} 读取", beta=beta, once=True, fine=REFUSED)
     found = reasons_of(reply)
     kw = dict(basis="documented", evidence=[*evidence, reply.exchange], expected={"dropped": [MODEL]},
               observed={"reader": other.id, "status": reply.status, "dropped": sorted(found)})

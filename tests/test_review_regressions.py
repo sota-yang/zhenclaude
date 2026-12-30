@@ -25,7 +25,7 @@ class BudgetAndInterruptions(unittest.TestCase):
 
         def answer(body):
             calls["n"] += 1
-            if calls["n"] >= 23:
+            if calls["n"] >= 24:
                 return 401, {"type": "error", "error": {"type": "authentication_error", "message": "bad key"}}
             return relay.handle("/v1/messages", {}, body)
 
@@ -72,6 +72,11 @@ class StreamingAndOutputs(unittest.TestCase):
         ctx = context(Scripted(lambda body: message("", stop="refusal")))
         row = tools._choice_none(ctx)
         self.assertEqual(row.verdict.value, "unknown")
+
+    def test_tool_none_empty_text_is_a_pass(self):
+        ctx = context(Scripted(lambda body: message("", stop="end_turn")))
+        row = tools._choice_none(ctx)
+        self.assertEqual(row.verdict.value, "pass", row.detail)
 
 
 class ToolPairing(unittest.TestCase):

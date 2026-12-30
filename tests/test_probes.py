@@ -76,6 +76,67 @@ class SignatureJudgement(unittest.TestCase):
         self.assertEqual({c: f.verdict.value for c, f in found.items()}, {
             "signature_tamper": "pass", "signature_binding": "pass", "model_binding": "unknown", "thinking_roundtrip": "unknown"})
 
+    def test_tamper_is_sent_with_error_policy(self):
+        relay = SimRelay(SimUpstream())
+        seen = []
+
+        class Recorder(Scripted):
+            def handle(self, path, headers, body, account=""):
+                if any(b.get("type") == "thinking"
+                       for m in body["messages"] if isinstance(m.get("content"), list)
+                       for b in m["content"]):
+                    seen.append((headers.get("anthropic-beta"),
+                                 (body.get("thinking") or {}).get("block_binding")))
+                return relay.handle(path, headers, body)
+
+        found = by_id(signature.run(context(Recorder(None), model="claude-opus-5-6")))
+        self.assertEqual(found["signature_tamper"].verdict.value, "pass")
+        behaviors = [(beta, bb and bb.get("prefix_mismatch_behavior")) for beta, bb in seen]
+        self.assertIn((signature.BINDING_BETA, "drop_block"), behaviors)
+        self.assertEqual(behaviors.count((signature.BINDING_BETA, "error")), 1)
+
+    def test_tamper_200_reports_the_unbilled_block(self):
+        relay = SimRelay(SimUpstream())
+        replayed = []
+
+        def answer(body):
+            has_block = any(b.get("type") == "thinking"
+                            for m in body["messages"] if isinstance(m.get("content"), list)
+                            for b in m["content"])
+            if has_block:
+                replayed.append(body)
+                if len(replayed) == 2:  # the corrupted signature
+                    return message(input_tokens=694)
+                return message(input_tokens=999)
+            return relay.handle("/v1/messages", {}, body)
+
+        found = by_id(signature.run(context(Scripted(answer), model="claude-opus-5-6")))
+        row = found["signature_tamper"]
+        self.assertEqual(row.verdict.value, "anomaly")
+        self.assertEqual(row.observed["input_tokens_intact"], 999)
+        self.assertEqual(row.observed["input_tokens_tampered"], 694)
+        self.assertIn("305", row.detail)
+
+    def test_cross_model_witness_still_runs_without_binding_beta(self):
+        relay = SimRelay(SimUpstream())
+        seen = []
+
+        class Twisted(Scripted):
+            def handle(self, path, headers, body, account=""):
+                replayed = next((b for m in body["messages"] if isinstance(m["content"], list) for b in m["content"]
+                                 if b.get("type") == "thinking"), None)
+                if replayed:
+                    if "block_binding" in body.get("thinking", {}):
+                        return (400, {"type": "error", "error": {}})
+                    if body["model"] == "claude-opus-5-5":
+                        seen.append((headers.get("anthropic-beta"), body.get("thinking")))
+                        return SignatureJudgement.noted("model_binding_mismatch")
+                return relay.handle(path, headers, body)
+
+        found = by_id(signature.run(context(Twisted(None), model="claude-opus-5-6")))
+        self.assertEqual(found["model_binding"].verdict.value, "pass")
+        self.assertEqual(seen, [(None, {"type": "adaptive"})])
+
     def test_a_block_that_works_in_any_conversation(self):
         found = self.run_with(lambda body, block: self.noted() if "Thank you!" in body["messages"][0]["content"] else None)
         self.assertEqual((found["signature_binding"].verdict, found["signature_binding"].severity), ("anomaly", "major"))
